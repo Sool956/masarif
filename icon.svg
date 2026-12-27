@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" fill="#0f766e"/>
+  <path d="M256 118 112 238h40v148h80v-96h48v96h80V238h40z" fill="#ffffff"/>
+  <circle cx="352" cy="352" r="70" fill="#f5b942"/>
+  <text x="352" y="377" font-family="Arial, sans-serif" font-size="72" font-weight="700" text-anchor="middle" fill="#0f766e">£</text>
+</svg>
