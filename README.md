@@ -1,0 +1,2 @@
+# masarif
+Household expenses app
