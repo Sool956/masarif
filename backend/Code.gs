@@ -168,7 +168,7 @@ function init_() {
 /**
  * اقتراحات الوصف: أكتر 3 أوصاف اتكتبت في كل فئة.
  * "خضار وفاكهة" و"فاكهه وخضار" بيتحسبوا واحد: بنشيل الفرق بين ة/ه وبنرتب الكلمات.
- * وبنعرض آخر طريقة اتكتب بيها الوصف.
+ * وبنعرض آخر طريقة اتكتب بيها الوصف، ومعاه آخر مبلغ اتدفع فيه (عشان الدوسة تملا المبلغ).
  */
 function suggestions_(list) {
   const byCat = {};
@@ -177,15 +177,15 @@ function suggestions_(list) {
     if (!note) return;
     const key = note.replace(/ة/g, 'ه').replace(/[أإآ]/g, 'ا').split(' ').filter(w => w !== 'و').map(w => w.replace(/^و/, '')).sort().join(' ');
     const c = byCat[x.category] = byCat[x.category] || {};
-    const s = c[key] = c[key] || { text: note, n: 0, ts: '' };
+    const s = c[key] = c[key] || { text: note, n: 0, ts: '', amount: 0 };
     s.n++;
-    if (x.ts >= s.ts) { s.ts = x.ts; s.text = note; }
+    if (x.ts >= s.ts) { s.ts = x.ts; s.text = note; s.amount = x.amount; }
   });
   const out = {};
   Object.keys(byCat).forEach(cat => {
     out[cat] = Object.keys(byCat[cat]).map(k => byCat[cat][k])
       .sort((a, b) => b.n - a.n || b.ts.localeCompare(a.ts))
-      .slice(0, 3).map(s => s.text);
+      .slice(0, 3).map(s => ({ t: s.text, a: s.amount }));
   });
   return out;
 }
