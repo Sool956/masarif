@@ -1,0 +1,466 @@
+/**
+ * مصاريف البيت — v4 (API)
+ * الشيت = قاعدة البيانات. الكود ده بقى API بيكلّمه الأبلكيشن اللي على GitHub Pages.
+ *
+ * النشر: Execute as: Me — Who has access: Anyone
+ * الحماية:
+ *   1) الدخول بجوجل: الأبلكيشن بيبعت "ID token" من جوجل، والكود بيتأكد منه عند جوجل نفسها،
+ *      وإن الإيميل موجود في شيت الأشخاص.
+ *   2) بعدها بنطلّع "session" (كود طويل عشوائي) الأبلكيشن بيحفظه، وكل طلب لازم يكون معاه.
+ *   الـ sessions والـ Client ID محفوظين في Script Properties، مش في الشيت.
+ * أي دالة اسمها بينتهي بـ _ مش ممكن حد يناديها من برّه.
+ */
+
+const TZ = 'Africa/Cairo';
+
+const SHEETS = {
+  EXP: 'المصاريف',
+  BUD: 'ميزانية البيت',
+  CAT: 'الفئات',
+  PPL: 'الأشخاص',
+};
+
+const EXP_HEADERS = ['ID', 'التاريخ', 'المبلغ', 'الفئة', 'الوصف', 'طريقة الدفع', 'سجّلها', 'وقت التسجيل'];
+const BUD_HEADERS = ['الشهر (YYYY-MM)', 'ميزانية الشهر', 'ملاحظات'];
+const CAT_HEADERS = ['الفئة', 'الأيقونة'];
+const PPL_HEADERS = ['الإيميل', 'الاسم'];
+
+const DEFAULT_CATS = [
+  ['البيت والأكل', '🛒'], ['صيانة البيت', '🔧'], ['فواتير', '💡'], ['الأولاد', '🎒'],
+  ['العربية', '🚗'], ['صحة', '💊'], ['لبس', '👕'], ['خروجات', '🎉'],
+  ['الشغل', '💼'], ['أقساط', '💳'], ['متفرقات', '📦'],
+];
+
+// اللي بيستخدم الأبلكيشن في الطلب الحالي (بيتحدد من كود الدخول)
+let CURRENT = null;
+
+/* ================= API ================= */
+
+/**
+ * الأبلكيشن بيبعت POST فيه: { code, action, args }
+ * بنستخدم text/plain في الطلب عشان المتصفح ما يعملش "preflight" (CORS) — Apps Script مش بيرد عليه.
+ */
+function doPost(e) {
+  let out;
+  try {
+    const req = JSON.parse((e && e.postData && e.postData.contents) || '{}');
+    if (req.action === 'login') {
+      out = { ok: true, data: login_(req.idToken) };
+      return ContentService.createTextOutput(JSON.stringify(out)).setMimeType(ContentService.MimeType.JSON);
+    }
+    CURRENT = userForSession_(req.session);
+    if (!CURRENT) { out = { ok: false, auth: true, error: 'لازم تسجل دخول تاني' }; throw null; }
+    if (req.action === 'logout') { endSession_(req.session); out = { ok: true }; throw null; }
+    const fn = ACTIONS_[req.action];
+    if (!fn) throw new Error('طلب مش معروف');
+    out = { ok: true, data: fn.apply(null, req.args || []) };
+  } catch (err) {
+    if (err) out = { ok: false, error: String(err && err.message || err) };
+  }
+  return ContentService.createTextOutput(JSON.stringify(out)).setMimeType(ContentService.MimeType.JSON);
+}
+
+/** لو حد فتح اللينك في المتصفح: مفيش أي بيانات، بس رسالة */
+function doGet() {
+  return ContentService.createTextOutput('مصاريف البيت API').setMimeType(ContentService.MimeType.TEXT);
+}
+
+const ACTIONS_ = {
+  init: () => init_(),
+  add: e => addExpense_(e),
+  update: (id, e) => updateExpense_(id, e),
+  remove: id => deleteExpense_(id),
+  budget: (ym, amount) => setBudget_(ym, amount),
+  month: ym => getMonthData_(ym),
+  year: y => getYearData_(y),
+};
+
+/* ================= الدخول بجوجل + الـ sessions ================= */
+
+/**
+ * شغّلها من المحرر مرة واحدة بعد ما تعمل OAuth Client في Google Cloud:
+ * اكتب الـ Client ID مكان النص اللي بين العلامتين.
+ */
+function setClientId() {
+  const id = 'PASTE_CLIENT_ID_HERE';
+  PropertiesService.getScriptProperties().setProperty('CLIENT_ID', id);
+  Logger.log('Client ID اتحفظ');
+}
+
+/** لو موبايل اتسرق أو عايز تخرّج الكل: بتلغي كل الـ sessions، وكل واحد يسجل بجوجل تاني */
+function resetSessions() {
+  PropertiesService.getScriptProperties().deleteProperty('SESSIONS');
+  Logger.log('اتلغت كل الـ sessions');
+}
+
+/**
+ * بنتأكد من الـ ID token عند جوجل نفسها (tokeninfo):
+ * - إنه طالع لأبلكيشننا إحنا (aud = Client ID بتاعنا)
+ * - وإن الإيميل متأكد منه
+ * - وإن الإيميل موجود في شيت الأشخاص
+ */
+function login_(idToken) {
+  if (!idToken) throw new Error('مفيش تسجيل دخول');
+  const clientId = PropertiesService.getScriptProperties().getProperty('CLIENT_ID');
+  const res = UrlFetchApp.fetch('https://oauth2.googleapis.com/tokeninfo?id_token=' + encodeURIComponent(idToken), { muteHttpExceptions: true });
+  if (res.getResponseCode() !== 200) throw new Error('جوجل رفض تسجيل الدخول — جرّب تاني');
+  const info = JSON.parse(res.getContentText());
+  if (!clientId || info.aud !== clientId) throw new Error('تسجيل الدخول مش طالع للأبلكيشن ده');
+  if (String(info.email_verified) !== 'true') throw new Error('الإيميل مش متأكد منه عند جوجل');
+
+  const email = String(info.email || '').toLowerCase();
+  const allowed = readRows_(SHEETS.PPL).some(r => String(r[0] || '').trim().toLowerCase() === email);
+  if (!allowed) throw new Error('الإيميل ده (' + email + ') مش مسموح له يدخل');
+
+  const key = email.split('@')[0];
+  const session = Utilities.getUuid().replace(/-/g, '') + Utilities.getUuid().replace(/-/g, '');
+  withLock_(() => {
+    const props = PropertiesService.getScriptProperties();
+    const all = JSON.parse(props.getProperty('SESSIONS') || '{}');
+    all[session] = { key: key, at: Date.now() };
+    props.setProperty('SESSIONS', JSON.stringify(all));
+  });
+  return { session: session, name: peopleMap_()[key] || key, email: email };
+}
+
+function userForSession_(session) {
+  if (!session) return null;
+  const all = JSON.parse(PropertiesService.getScriptProperties().getProperty('SESSIONS') || '{}');
+  const s = all[session];
+  return s ? { key: s.key, name: peopleMap_()[s.key] || s.key } : null;
+}
+
+function endSession_(session) {
+  withLock_(() => {
+    const props = PropertiesService.getScriptProperties();
+    const all = JSON.parse(props.getProperty('SESSIONS') || '{}');
+    delete all[session];
+    props.setProperty('SESSIONS', JSON.stringify(all));
+  });
+}
+
+/* ================= الدوال ================= */
+
+function init_() {
+  ensureSetup_();
+  const all = readExpenses_();
+  const cats = readRows_(SHEETS.CAT)
+    .filter(r => String(r[0]).trim() !== '')
+    .map((r, i) => ({ name: String(r[0]).trim(), icon: String(r[1] || '').trim() || '📦', order: i }));
+
+  const since = fmt_(new Date(Date.now() - 90 * 864e5));
+  const recentAll = all.filter(x => x.date >= since);
+
+  // ترتيب الفئات: الأكتر استخدام في آخر 90 يوم الأول
+  const uses = {};
+  recentAll.forEach(x => { uses[x.category] = (uses[x.category] || 0) + 1; });
+  cats.sort((a, b) => (uses[b.name] || 0) - (uses[a.name] || 0) || a.order - b.order);
+
+  return {
+    cats: cats,
+    user: CURRENT.name,
+    today: fmt_(new Date()),
+    recent: recent_(all),
+    suggest: suggestions_(recentAll),
+  };
+}
+
+/**
+ * اقتراحات الوصف: أكتر 3 أوصاف اتكتبت في كل فئة.
+ * "خضار وفاكهة" و"فاكهه وخضار" بيتحسبوا واحد: بنشيل الفرق بين ة/ه وبنرتب الكلمات.
+ * وبنعرض آخر طريقة اتكتب بيها الوصف.
+ */
+function suggestions_(list) {
+  const byCat = {};
+  list.forEach((x, i) => {
+    const note = x.note.trim().replace(/\s+/g, ' ');
+    if (!note) return;
+    const key = note.replace(/ة/g, 'ه').replace(/[أإآ]/g, 'ا').split(' ').filter(w => w !== 'و').map(w => w.replace(/^و/, '')).sort().join(' ');
+    const c = byCat[x.category] = byCat[x.category] || {};
+    const s = c[key] = c[key] || { text: note, n: 0, ts: '' };
+    s.n++;
+    if (x.ts >= s.ts) { s.ts = x.ts; s.text = note; }
+  });
+  const out = {};
+  Object.keys(byCat).forEach(cat => {
+    out[cat] = Object.keys(byCat[cat]).map(k => byCat[cat][k])
+      .sort((a, b) => b.n - a.n || b.ts.localeCompare(a.ts))
+      .slice(0, 3).map(s => s.text);
+  });
+  return out;
+}
+
+function recent_(all) {
+  return all.map((x, i) => ({ x: x, i: i }))
+    .sort((a, b) => b.x.ts.localeCompare(a.x.ts) || b.i - a.i)
+    .slice(0, 3).map(o => o.x);
+}
+
+function addExpense_(e) {
+  const v = validate_(e);
+  const id = 'E' + Utilities.getUuid().replace(/-/g, '').slice(0, 10);
+  withLock_(() => {
+    sheet_(SHEETS.EXP).appendRow([id, v.date, v.amount, v.category, v.note, v.method, CURRENT.key, new Date()]);
+  });
+  return id;
+}
+
+function updateExpense_(id, e) {
+  const v = validate_(e);
+  return withLock_(() => {
+    const row = findRow_(id);
+    if (!row) throw new Error('المصروف ده مش موجود — ممكن يكون اتمسح');
+    sheet_(SHEETS.EXP).getRange(row, 2, 1, 5).setValues([[v.date, v.amount, v.category, v.note, v.method]]);
+    return true;
+  });
+}
+
+function deleteExpense_(id) {
+  return withLock_(() => {
+    const row = findRow_(id);
+    if (!row) return false;
+    sheet_(SHEETS.EXP).deleteRow(row);
+    return true;
+  });
+}
+
+function setBudget_(ym, amount) {
+  if (!/^\d{4}-\d{2}$/.test(ym)) throw new Error('شهر غلط');
+  amount = Number(amount) || 0;
+  return withLock_(() => {
+    const sh = sheet_(SHEETS.BUD);
+    const n = sh.getLastRow() - 1;
+    const rows = n > 0 ? sh.getRange(2, 1, n, 2).getValues() : [];
+    for (let i = 0; i < rows.length; i++) {
+      if (monthKeyOf_(rows[i][0]) === ym) {
+        sh.getRange(i + 2, 2).setValue(amount > 0 ? amount : '');
+        return true;
+      }
+    }
+    if (amount > 0) sh.appendRow([ym, amount, '']);
+    return true;
+  });
+}
+
+function getMonthData_(ym) {
+  const all = readExpenses_();
+  const totals = monthTotals_(all);
+  const exp = all.filter(x => x.date.slice(0, 7) === ym);
+  const totalExp = sum_(exp);
+
+  const byCat = {};
+  exp.forEach(x => { byCat[x.category] = (byCat[x.category] || 0) + x.amount; });
+  const cats = Object.keys(byCat).map(k => ({ name: k, spent: byCat[k] })).sort((a, b) => b.spent - a.spent);
+
+  const today = fmt_(new Date());
+  const [y, m] = ym.split('-').map(Number);
+  let days = 0;
+  if (ym === today.slice(0, 7)) days = Number(today.slice(8, 10));
+  else if (ym < today.slice(0, 7)) days = new Date(y, m, 0).getDate();
+
+  return {
+    ym: ym,
+    totalExp: totalExp,
+    prevExp: totals[shiftYm_(ym, -1)] || 0,
+    dailyAvg: days ? totalExp / days : 0,
+    cats: cats,
+    entries: exp.sort((a, b) => b.date.localeCompare(a.date) || b.ts.localeCompare(a.ts)),
+    budget: budgetFor_(ym, totals),
+  };
+}
+
+function getYearData_(y) {
+  y = Number(y);
+  const all = readExpenses_();
+  const months = [];
+  for (let i = 1; i <= 12; i++) months.push({ m: i, exp: 0 });
+  const cats = {};
+  all.forEach(x => {
+    if (Number(x.date.slice(0, 4)) !== y) return;
+    months[Number(x.date.slice(5, 7)) - 1].exp += x.amount;
+    cats[x.category] = (cats[x.category] || 0) + x.amount;
+  });
+  const curYm = fmt_(new Date()).slice(0, 7);
+  let basis = months.filter(x => x.exp > 0 && ymOf_(y, x.m) < curYm);
+  const partial = basis.length === 0;
+  if (partial) basis = months.filter(x => x.exp > 0);
+  const vals = basis.map(x => x.exp);
+  return {
+    year: y, months: months,
+    total: months.reduce((s, x) => s + x.exp, 0),
+    avg: vals.length ? vals.reduce((s, v) => s + v, 0) / vals.length : 0,
+    min: vals.length ? Math.min.apply(null, vals) : 0,
+    max: vals.length ? Math.max.apply(null, vals) : 0,
+    basisCount: vals.length,
+    activeCount: months.filter(x => x.exp > 0).length,
+    partial: partial, curYm: curYm,
+    cats: Object.keys(cats).map(k => ({ name: k, total: cats[k] })).sort((a, b) => b.total - a.total),
+  };
+}
+
+/* ================= الميزانية والترحيل ================= */
+
+function budgetFor_(ym, totals) {
+  const budgets = readBudgets_();
+  if (!budgets[ym]) return null;
+  let start = ym;
+  while (budgets[shiftYm_(start, -1)]) start = shiftYm_(start, -1);
+  let carry = 0;
+  for (let cur = start; ; cur = shiftYm_(cur, 1)) {
+    const available = budgets[cur] + carry;
+    if (cur === ym) {
+      const spent = totals[ym] || 0;
+      return { budget: budgets[ym], carry: carry, available: available, spent: spent, left: available - spent };
+    }
+    carry = available - (totals[cur] || 0);
+  }
+}
+
+function readBudgets_() {
+  const out = {};
+  readRows_(SHEETS.BUD).forEach(r => {
+    const k = monthKeyOf_(r[0]);
+    const v = Number(r[1]) || 0;
+    if (k && v > 0) out[k] = v;
+  });
+  return out;
+}
+
+/* ================= Helpers ================= */
+
+function setup() { ensureSetup_(); }
+
+function ss_() { return SpreadsheetApp.getActiveSpreadsheet(); }
+
+function sheet_(name) {
+  const sh = ss_().getSheetByName(name);
+  if (!sh) throw new Error('شيت "' + name + '" مش موجود');
+  return sh;
+}
+
+function withLock_(fn) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try { return fn(); } finally { lock.releaseLock(); }
+}
+
+function validate_(e) {
+  const amount = Number(e && e.amount);
+  if (!(amount > 0)) throw new Error('المبلغ لازم يكون رقم أكبر من صفر');
+  if (!e.category) throw new Error('اختار الفئة');
+  return {
+    amount: amount, category: String(e.category),
+    date: toDate_(e.date) || new Date(),
+    note: String(e.note || '').slice(0, 300),
+    method: e.method || 'كاش',
+  };
+}
+
+function findRow_(id) {
+  if (!id) return 0;
+  const sh = sheet_(SHEETS.EXP);
+  const n = sh.getLastRow() - 1;
+  if (n < 1) return 0;
+  const ids = sh.getRange(2, 1, n, 1).getValues();
+  for (let i = 0; i < n; i++) if (String(ids[i][0]) === String(id)) return i + 2;
+  return 0;
+}
+
+function ensureSetup_() {
+  const ss = ss_();
+  ensureSheet_(ss, SHEETS.EXP, EXP_HEADERS, sh => {
+    sh.getRange('B2:B').setNumberFormat('yyyy-mm-dd');
+    sh.getRange('C2:C').setNumberFormat('#,##0.##');
+  });
+  ensureSheet_(ss, SHEETS.BUD, BUD_HEADERS, sh => { sh.getRange('A2:A').setNumberFormat('@'); });
+  ensureSheet_(ss, SHEETS.CAT, CAT_HEADERS, sh => { sh.getRange(2, 1, DEFAULT_CATS.length, 2).setValues(DEFAULT_CATS); });
+  ensureSheet_(ss, SHEETS.PPL, PPL_HEADERS, null);
+}
+
+function ensureSheet_(ss, name, headers, onCreate) {
+  let sh = ss.getSheetByName(name);
+  if (!sh) {
+    sh = ss.insertSheet(name);
+    sh.getRange(1, 1, 1, headers.length).setValues([headers])
+      .setFontWeight('bold').setBackground('#0f766e').setFontColor('#ffffff');
+    sh.setFrozenRows(1);
+    sh.setRightToLeft(true);
+    if (onCreate) onCreate(sh);
+  }
+  return sh;
+}
+
+function readRows_(name) {
+  const sh = sheet_(name);
+  const n = sh.getLastRow() - 1;
+  if (n < 1) return [];
+  return sh.getRange(2, 1, n, sh.getLastColumn()).getValues();
+}
+
+function readExpenses_() {
+  const names = peopleMap_();
+  return readRows_(SHEETS.EXP).map(r => {
+    const d = toDate_(r[1]);
+    const amount = Number(String(r[2]).replace(/,/g, '')) || 0;
+    if (!d || !(amount > 0)) return null;
+    const by = String(r[6] || '');
+    return {
+      id: String(r[0] || ''), date: fmt_(d), amount: amount,
+      category: String(r[3] || 'متفرقات'), note: String(r[4] || ''),
+      method: String(r[5] || ''), by: names[by] || by, ts: tsStr_(r[7]),
+    };
+  }).filter(Boolean);
+}
+
+function peopleMap_() {
+  const out = {};
+  const sh = ss_().getSheetByName(SHEETS.PPL);
+  if (!sh || sh.getLastRow() < 2) return out;
+  sh.getRange(2, 1, sh.getLastRow() - 1, 2).getValues().forEach(r => {
+    const key = String(r[0] || '').split('@')[0].trim();
+    const name = String(r[1] || '').trim();
+    if (key && name) out[key] = name;
+  });
+  return out;
+}
+
+function monthTotals_(all) {
+  const t = {};
+  all.forEach(x => { const k = x.date.slice(0, 7); t[k] = (t[k] || 0) + x.amount; });
+  return t;
+}
+
+function monthKeyOf_(v) {
+  if (v instanceof Date && !isNaN(v.getTime())) return Utilities.formatDate(v, TZ, 'yyyy-MM');
+  const m = String(v || '').trim().match(/^(\d{4})[-/](\d{1,2})/);
+  return m ? m[1] + '-' + ('0' + m[2]).slice(-2) : '';
+}
+
+function shiftYm_(ym, d) {
+  let [y, m] = ym.split('-').map(Number);
+  m += d;
+  while (m < 1) { m += 12; y--; }
+  while (m > 12) { m -= 12; y++; }
+  return ymOf_(y, m);
+}
+
+function ymOf_(y, m) { return y + '-' + ('0' + m).slice(-2); }
+
+function toDate_(v) {
+  if (v instanceof Date && !isNaN(v.getTime())) return v;
+  if (typeof v === 'string' && /^\d{4}-\d{1,2}-\d{1,2}/.test(v)) {
+    const p = v.split(/[-T ]/).map(Number);
+    return new Date(p[0], p[1] - 1, p[2], 12);
+  }
+  return null;
+}
+
+function fmt_(d) { return Utilities.formatDate(d, TZ, 'yyyy-MM-dd'); }
+
+function tsStr_(v) {
+  if (v instanceof Date) return Utilities.formatDate(v, TZ, 'yyyy-MM-dd HH:mm:ss');
+  const s = String(v || '');
+  return /^\d{4}-\d{2}-\d{2}/.test(s) ? s : '';
+}
+
+function sum_(arr) { return arr.reduce((s, x) => s + x.amount, 0); }
