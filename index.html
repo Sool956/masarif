@@ -42,7 +42,11 @@ main{padding:10px 12px;max-width:520px;margin:0 auto}
 .cat b{display:block;font-size:18px;font-weight:400;line-height:1.2}
 .lh{font-size:12px;color:var(--mute);font-weight:700;margin:14px 0 0}
 .cat.on{background:var(--pri);border-color:var(--pri);color:#fff}
-.pills{display:flex;gap:6px;margin-top:10px;flex-wrap:wrap}
+.meta{display:block;width:100%;border:0;background:none;font:inherit;font-size:12px;color:var(--mute);text-align:right;padding:8px 0 0}
+.meta .hot{color:var(--coral);font-weight:700}
+.meta .ch{color:var(--pri);font-weight:600}
+.cat.more{color:var(--mute)}
+.q small{opacity:.75;margin-right:2px}
 .pill{border:1px solid var(--line);background:#fff;border-radius:99px;padding:4px 12px;font:inherit;font-size:13px;color:var(--mute)}
 .pill.on{border-color:var(--pri);color:var(--pri)}
 .details{display:none;margin-top:8px}
@@ -121,11 +125,7 @@ nav button.on{color:var(--pri);font-weight:700}
 
       <div class="qs" id="noteChips"></div>
 
-      <div class="pills">
-        <button class="pill" id="dayPill" type="button">النهارده</button>
-        <button class="pill" id="methodPill" type="button">كاش</button>
-        <button class="pill" id="morePill" type="button">+ وصف</button>
-      </div>
+      <button class="meta" id="metaLine" type="button" aria-label="التاريخ وطريقة الدفع والوصف"></button>
       <div class="details" id="details">
         <div class="row2">
           <input id="date" class="f" type="date" aria-label="التاريخ">
@@ -284,53 +284,72 @@ $('recent').addEventListener('click', function(e){
 });
 
 /* ---------- التسجيل ---------- */
+/* الفئات: أكتر 7 استخدامًا (السيرفر بيرتبهم) والباقي ورا زرار "الباقي" */
+var TOP_CATS = 7;
 function renderGrid(){
-  $('catGrid').innerHTML = S.init.cats.map(function(c){
+  var cats = S.init.cats, many = cats.length > TOP_CATS + 1;
+  var hiddenSel = cats.findIndex(function(c){ return c.name === S.cat; }) >= TOP_CATS;
+  var all = !many || S.allCats || hiddenSel;
+  var shown = all ? cats : cats.slice(0, TOP_CATS);
+  $('catGrid').innerHTML = shown.map(function(c){
     return '<button class="cat'+(c.name===S.cat?' on':'')+'" type="button" data-cat="'+esc(c.name)+'"><b>'+esc(c.icon)+'</b>'+esc(c.name)+'</button>';
-  }).join('') || '<span class="muted">زوّد فئات من شيت "الفئات"</span>';
+  }).join('')
+  + (many && !hiddenSel ? '<button class="cat more" type="button" data-more="1"><b>'+(all?'▴':'⋯')+'</b>'+(all?'أقل':'الباقي')+'</button>' : '')
+  || '<span class="muted">زوّد فئات من شيت "الفئات"</span>';
 }
 $('catGrid').addEventListener('click', function(e){
+  if (e.target.closest('[data-more]')) { S.allCats = !S.allCats; renderGrid(); return; }
   var b = e.target.closest('[data-cat]'); if (!b) return;
   S.cat = b.dataset.cat; renderGrid(); renderChips();
 });
 
 /* ---------- اقتراحات الوصف: أكتر 3 أوصاف اتكتبت في الفئة دي ---------- */
 function renderChips(){
-  var list = (S.cat && S.init.suggest && S.init.suggest[S.cat]) || [];
+  var list = chipList();
   var note = $('note').value.trim();
   $('noteChips').classList.toggle('on', list.length > 0);
   $('noteChips').innerHTML = list.length ? '<span class="lbl2">الوصف — دوس على واحد أو اكتب جديد</span>'
-    + list.map(function(t){ return '<button class="q' + (t === note ? ' on' : '') + '" type="button" data-q="' + esc(t) + '">' + esc(t) + '</button>'; }).join('')
+    + list.map(function(s, i){ return '<button class="q' + (s.t === note ? ' on' : '') + '" type="button" data-q="' + i + '">' + esc(s.t) + (s.a ? ' <small>· ' + money(s.a) + '</small>' : '') + '</button>'; }).join('')
     + '<button class="q" type="button" data-q="">+ وصف تاني</button>' : '';
+}
+/* بيقبل الشكل القديم (نص) والجديد ({t: الوصف, a: آخر مبلغ}) */
+function chipList(){
+  var raw = (S.cat && S.init.suggest && S.init.suggest[S.cat]) || [];
+  return raw.map(function(s){ return typeof s === 'string' ? { t: s, a: 0 } : s; });
 }
 $('noteChips').addEventListener('click', function(e){
   var b = e.target.closest('[data-q]'); if (!b) return;
-  var t = b.dataset.q;
-  if (!t) { openDetails($('note')); return; }
-  $('note').value = ($('note').value.trim() === t) ? '' : t;  // دوسة تانية تشيله
+  if (b.dataset.q === '') { openDetails($('note')); return; }
+  var s = chipList()[Number(b.dataset.q)];
+  var amt = $('amount').value.trim();
+  var autoAmt = !amt || amt === S.autoAmt;   // المبلغ فاضي أو اتملا من اقتراح قبل كده
+  if ($('note').value.trim() === s.t) {       // دوسة تانية تشيله
+    $('note').value = '';
+    if (autoAmt) { $('amount').value = ''; S.autoAmt = ''; }
+  } else {
+    $('note').value = s.t;
+    if (autoAmt && s.a) { $('amount').value = S.autoAmt = String(s.a); }
+  }
   updatePills(); renderChips();
 });
+/* سطر صغير: النهارده · كاش — اللي مش عادي بس هو اللي يتلوّن */
 function updatePills(){
-  var d = $('date').value;
-  $('dayPill').textContent = d === S.init.today ? 'النهارده' : dayLabel(d);
-  $('dayPill').classList.toggle('on', d !== S.init.today);
-  $('methodPill').textContent = $('method').value;
-  $('methodPill').classList.toggle('on', $('method').value !== 'كاش');
-  var n = $('note').value.trim();
-  $('morePill').textContent = n ? ('✎ ' + (n.length > 14 ? n.slice(0,14)+'…' : n)) : '+ وصف';
-  $('morePill').classList.toggle('on', !!n);
+  var d = $('date').value, m = $('method').value, n = $('note').value.trim();
+  var parts = [
+    d === S.init.today ? 'النهارده' : '<span class="hot">' + esc(dayLabel(d)) + '</span>',
+    m === 'كاش' ? 'كاش' : '<span class="hot">' + esc(m) + '</span>'
+  ];
+  if (n && !chipList().some(function(s){ return s.t === n; })) parts.push('✎ ' + esc(n.length > 18 ? n.slice(0,18)+'…' : n));
+  else if (!n && !chipList().length) parts.push('+ وصف');
+  $('metaLine').innerHTML = '📅 ' + parts.join(' · ') + ' &nbsp;<span class="ch">' + ($('details').classList.contains('on') ? 'إخفاء' : 'تغيير') + '</span>';
 }
-function openDetails(focusEl){ $('details').classList.add('on'); if (focusEl) focusEl.focus(); }
-$('dayPill').onclick = function(){ openDetails(); try { $('date').showPicker(); } catch(e) { $('date').focus(); } };
-$('methodPill').onclick = function(){
-  var s = $('method'); s.selectedIndex = (s.selectedIndex + 1) % s.options.length; updatePills();
-};
-$('morePill').onclick = function(){ openDetails($('note')); };
+function openDetails(focusEl){ $('details').classList.add('on'); updatePills(); if (focusEl) focusEl.focus(); }
+$('metaLine').onclick = function(){ $('details').classList.toggle('on'); updatePills(); };
 ['date','method','note'].forEach(function(id){ $(id).addEventListener('input', updatePills); $(id).addEventListener('change', updatePills); });
 $('note').addEventListener('input', function(){ renderChips(); });
 
 function resetForm(){
-  S.editing = null; S.cat = null;
+  S.editing = null; S.cat = null; S.allCats = false; S.autoAmt = '';
   $('amount').value = ''; $('note').value = '';
   $('date').value = S.init.today; $('method').selectedIndex = 0;
   $('details').classList.remove('on');
@@ -340,6 +359,7 @@ function resetForm(){
   renderGrid(); renderChips(); updatePills();
 }
 function startEdit(x){
+  S.autoAmt = '';
   S.editing = x; S.cat = x.category;
   $('amount').value = x.amount; $('note').value = x.note;
   $('date').value = x.date; $('method').value = x.method || 'كاش';
