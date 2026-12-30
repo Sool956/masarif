@@ -70,6 +70,8 @@ nav button.on{color:var(--pri);font-weight:700}
 .navbar{display:flex;align-items:center;gap:8px;margin-bottom:10px}
 .navbar button{border:0;background:#fff;border-radius:10px;width:40px;height:38px;font-size:18px;color:var(--ink)}
 .navbar .m{flex:1;text-align:center;font-weight:700;background:#fff;border-radius:10px;padding:6px}
+.navbar .rng{font-size:11px;font-weight:400;color:var(--mute)}
+.navbar .rng:empty{display:none}
 .total{text-align:center;padding:4px 0 2px}
 .total b{display:block;font-size:32px;direction:ltr}
 .total span{font-size:13px;color:var(--mute)}
@@ -145,10 +147,11 @@ nav button.on{color:var(--pri);font-weight:700}
 
   <!-- ========== الشهر ========== -->
   <section id="t-month" class="tab">
-    <div class="navbar"><button data-mshift="-1" aria-label="الشهر اللي فات">›</button><div class="m" id="mLabel"></div><button data-mshift="1" aria-label="الشهر اللي جاي">‹</button></div>
+    <div class="navbar"><button data-mshift="-1" aria-label="الشهر اللي فات">›</button><div class="m"><div id="mLabel"></div><div class="rng" id="mRange"></div></div><button data-mshift="1" aria-label="الشهر اللي جاي">‹</button></div>
     <div class="card">
       <div class="total"><b id="mTotal">—</b><span id="mSub"></span></div>
       <div id="mNotes"></div>
+      <div style="text-align:center"><button class="link" id="payBtn" style="display:none"></button></div>
       <div style="text-align:center"><button class="link" id="budBtn">حط ميزانية للشهر ده (اختياري)</button></div>
     </div>
     <div class="card" id="catCard"><div id="catBars" class="loading">جاري التحميل…</div></div>
@@ -255,7 +258,7 @@ async function init(){
   S.icons = {};
   S.init.cats.forEach(function(c){ S.icons[c.name] = c.icon; });
   $('who').textContent = S.init.user;
-  S.ym = S.init.today.slice(0,7);
+  S.ym = S.init.period || S.init.today.slice(0,7);  // الشهر الحالي (بيبدأ من آخر قبض)
   S.year = Number(S.init.today.slice(0,4));
   resetForm();
   renderRecent(S.init.recent);
@@ -434,6 +437,7 @@ function renderMonth(){
   }
   $('mNotes').innerHTML = n;
   $('budBtn').textContent = b ? 'تعديل ميزانية الشهر' : 'حط ميزانية للشهر ده (اختياري)';
+  renderRange(md); renderPayBtn(md);
 
   var max = Math.max.apply(null, [1].concat(md.cats.map(function(c){ return c.spent; })));
   $('catCard').style.display = md.cats.length ? '' : 'none';
@@ -466,6 +470,45 @@ $('list').addEventListener('click', function(e){
   if (!x.id) { toast('السطر ده اتكتب في الشيت مباشرة — عدّله من هناك'); return; }
   startEdit(x);
 });
+/* ---------- الشهر من القبض للقبض ---------- */
+function shortDay(d){ var p = d.split('-').map(Number); return p[2] + ' ' + MONTHS[p[1]-1]; }
+function renderRange(md){
+  var r = md.range, t = '';
+  if (r === undefined) t = '';          // سيرفر قديم
+  else if (!r) t = 'مفيش قبض متسجل للشهر ده';
+  else if (r.payday && !r.end) t = 'من ' + shortDay(r.start) + ' · لسه شغال';
+  else if (r.payday || r.start.slice(8) !== '01' || nextDay(r.end).slice(8) !== '01') t = 'من ' + shortDay(r.start) + ' لـ ' + shortDay(r.end);
+  $('mRange').textContent = t;
+}
+function nextDay(d){ var p = d.split('-').map(Number); var x = new Date(Date.UTC(p[0], p[1]-1, p[2]+1)); return x.toISOString().slice(0,10); }
+/* الزرار بيظهر في الشهر الحالي بس، وبشكل هادي لأنه بيتستخدم مرة في الشهر */
+function renderPayBtn(md){
+  var p = md.payday, btn = $('payBtn');
+  btn.style.display = (p && md.ym === p.current) ? '' : 'none';
+  if (!p) return;
+  btn.textContent = p.last === p.today ? '✓ القبض اتسجل النهارده · إلغاء' : '💰 القبض نزل؟ سجّله هنا';
+}
+$('payBtn').onclick = async function(){
+  var p = S.md.payday, date, on;
+  if (p.last === p.today) {
+    if (!confirm('تلغي تسجيل القبض النهارده؟')) return;
+    date = p.today; on = false;
+  } else {
+    var v = prompt('القبض نزل يوم إيه؟ (سيبه زي ما هو لو النهارده)', p.today);
+    if (v === null) return;
+    date = normNum(v).trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) { toast('اكتب التاريخ كده: ' + p.today); return; }
+    on = true;
+  }
+  try {
+    await api('payday', [date, on]);
+    var d = await api('init'); S.init.period = d.period;
+    S.ym = d.period; S.yd = null;
+    toast(on ? 'اتسجل ✓ الشهر الجديد بدأ من ' + shortDay(date) : 'اتلغى');
+    loadMonth();
+  } catch(e) { toast('حصل خطأ: ' + errMsg(e)); }
+};
+
 $('budBtn').onclick = async function(){
   var cur = S.md && S.md.budget ? S.md.budget.budget : '';
   var v = prompt('ميزانية ' + monthLabel(S.ym) + ' (سيبها فاضية عشان تشيلها):', cur);
