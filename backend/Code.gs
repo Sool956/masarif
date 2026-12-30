@@ -18,12 +18,14 @@ const SHEETS = {
   BUD: 'ميزانية البيت',
   CAT: 'الفئات',
   PPL: 'الأشخاص',
+  PAY: 'أيام القبض',
 };
 
 const EXP_HEADERS = ['ID', 'التاريخ', 'المبلغ', 'الفئة', 'الوصف', 'طريقة الدفع', 'سجّلها', 'وقت التسجيل'];
 const BUD_HEADERS = ['الشهر (YYYY-MM)', 'ميزانية الشهر', 'ملاحظات'];
 const CAT_HEADERS = ['الفئة', 'الأيقونة'];
 const PPL_HEADERS = ['الإيميل', 'الاسم'];
+const PAY_HEADERS = ['تاريخ القبض', 'سجّلها', 'وقت التسجيل'];
 
 const DEFAULT_CATS = [
   ['البيت والأكل', '🛒'], ['صيانة البيت', '🔧'], ['فواتير', '💡'], ['الأولاد', '🎒'],
@@ -73,6 +75,7 @@ const ACTIONS_ = {
   budget: (ym, amount) => setBudget_(ym, amount),
   month: ym => getMonthData_(ym),
   year: y => getYearData_(y),
+  payday: (date, on) => setPayday_(date, on),
 };
 
 /* ================= الدخول بجوجل + الـ sessions ================= */
@@ -157,6 +160,7 @@ function init_() {
   cats.sort((a, b) => (uses[b.name] || 0) - (uses[a.name] || 0) || a.order - b.order);
 
   return {
+    period: periodKey_(fmt_(new Date()), cycles_()),
     cats: cats,
     user: CURRENT.name,
     today: fmt_(new Date()),
@@ -244,22 +248,29 @@ function setBudget_(ym, amount) {
 
 function getMonthData_(ym) {
   const all = readExpenses_();
-  const totals = monthTotals_(all);
-  const exp = all.filter(x => x.date.slice(0, 7) === ym);
+  const cycles = cycles_();
+  const totals = monthTotals_(all, cycles);
+  const exp = all.filter(x => periodKey_(x.date, cycles) === ym);
   const totalExp = sum_(exp);
+  const range = periodRange_(ym, cycles);
 
   const byCat = {};
   exp.forEach(x => { byCat[x.category] = (byCat[x.category] || 0) + x.amount; });
   const cats = Object.keys(byCat).map(k => ({ name: k, spent: byCat[k] })).sort((a, b) => b.spent - a.spent);
 
+  // متوسط اليوم: عدد الأيام اللي فاتت من الشهر ده لحد النهارده
   const today = fmt_(new Date());
-  const [y, m] = ym.split('-').map(Number);
   let days = 0;
-  if (ym === today.slice(0, 7)) days = Number(today.slice(8, 10));
-  else if (ym < today.slice(0, 7)) days = new Date(y, m, 0).getDate();
+  if (range && range.start <= today) {
+    const last = range.end && range.end < today ? range.end : today;
+    days = daysBetween_(range.start, last) + 1;
+  }
+  const paydays = readPaydays_();
 
   return {
     ym: ym,
+    range: range,
+    payday: { last: paydays[paydays.length - 1] || '', today: today, current: periodKey_(today, cycles) },
     totalExp: totalExp,
     prevExp: totals[shiftYm_(ym, -1)] || 0,
     dailyAvg: days ? totalExp / days : 0,
@@ -272,15 +283,17 @@ function getMonthData_(ym) {
 function getYearData_(y) {
   y = Number(y);
   const all = readExpenses_();
+  const cycles = cycles_();
   const months = [];
   for (let i = 1; i <= 12; i++) months.push({ m: i, exp: 0 });
   const cats = {};
   all.forEach(x => {
-    if (Number(x.date.slice(0, 4)) !== y) return;
-    months[Number(x.date.slice(5, 7)) - 1].exp += x.amount;
+    const k = periodKey_(x.date, cycles);
+    if (Number(k.slice(0, 4)) !== y) return;
+    months[Number(k.slice(5, 7)) - 1].exp += x.amount;
     cats[x.category] = (cats[x.category] || 0) + x.amount;
   });
-  const curYm = fmt_(new Date()).slice(0, 7);
+  const curYm = periodKey_(fmt_(new Date()), cycles);
   let basis = months.filter(x => x.exp > 0 && ymOf_(y, x.m) < curYm);
   const partial = basis.length === 0;
   if (partial) basis = months.filter(x => x.exp > 0);
@@ -375,6 +388,7 @@ function ensureSetup_() {
   ensureSheet_(ss, SHEETS.BUD, BUD_HEADERS, sh => { sh.getRange('A2:A').setNumberFormat('@'); });
   ensureSheet_(ss, SHEETS.CAT, CAT_HEADERS, sh => { sh.getRange(2, 1, DEFAULT_CATS.length, 2).setValues(DEFAULT_CATS); });
   ensureSheet_(ss, SHEETS.PPL, PPL_HEADERS, null);
+  ensureSheet_(ss, SHEETS.PAY, PAY_HEADERS, sh => { sh.getRange('A2:A').setNumberFormat('yyyy-mm-dd'); });
 }
 
 function ensureSheet_(ss, name, headers, onCreate) {
@@ -424,10 +438,88 @@ function peopleMap_() {
   return out;
 }
 
-function monthTotals_(all) {
+function monthTotals_(all, cycles) {
   const t = {};
-  all.forEach(x => { const k = x.date.slice(0, 7); t[k] = (t[k] || 0) + x.amount; });
+  all.forEach(x => { const k = periodKey_(x.date, cycles); t[k] = (t[k] || 0) + x.amount; });
   return t;
+}
+
+/* ================= أيام القبض: الشهر بيبدأ من يوم القبض ================= */
+/*
+ * قبل أول يوم قبض متسجل: الشهور عادية (من 1 لآخر الشهر).
+ * بعده: كل "شهر" من يوم قبض لحد اليوم اللي قبل القبض اللي بعده.
+ * اسم الشهر (YYYY-MM) = الشهر اللي فيه بعد 14 يوم من القبض، يعني الشهر اللي واخد أغلب الأيام.
+ * الاسم ثابت حتى بعد ما القبض الجاي يتسجل، عشان الميزانية متربوطة بيه.
+ */
+
+function setPayday_(date, on) {
+  date = String(date || '');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error('تاريخ غلط');
+  if (date > fmt_(new Date())) throw new Error('التاريخ ده لسه ما جاش');
+  ensureSetup_();
+  return withLock_(() => {
+    const sh = sheet_(SHEETS.PAY);
+    const n = sh.getLastRow() - 1;
+    const rows = n > 0 ? sh.getRange(2, 1, n, 1).getValues() : [];
+    const idx = [];
+    rows.forEach((r, i) => { const d = toDate_(r[0]); if (d && fmt_(d) === date) idx.push(i + 2); });
+    if (on && !idx.length) sh.appendRow([date, CURRENT.key, new Date()]);
+    if (!on) idx.reverse().forEach(row => sh.deleteRow(row));
+    return true;
+  });
+}
+
+function readPaydays_() {
+  const sh = ss_().getSheetByName(SHEETS.PAY);
+  if (!sh || sh.getLastRow() < 2) return [];
+  const set = {};
+  sh.getRange(2, 1, sh.getLastRow() - 1, 1).getValues().forEach(r => { const d = toDate_(r[0]); if (d) set[fmt_(d)] = 1; });
+  return Object.keys(set).sort();
+}
+
+/** [{key, start, end}] — end فاضي يعني الشهر لسه شغال */
+function cycles_() {
+  const days = readPaydays_();
+  const out = [];
+  days.forEach((start, i) => {
+    let key = addDays_(start, 14).slice(0, 7);
+    // أول شهر: لو فيه أيام قبله في نفس الشهر، الأيام دي ليها شهر عادي باسم الشهر ده
+    const min = i === 0 ? (start.slice(8) === '01' ? start.slice(0, 7) : shiftYm_(start.slice(0, 7), 1)) : shiftYm_(out[i - 1].key, 1);
+    if (key < min) key = min;
+    out.push({ key: key, start: start, end: days[i + 1] ? addDays_(days[i + 1], -1) : '' });
+  });
+  return out;
+}
+
+function periodKey_(date, cycles) {
+  if (!cycles.length || date < cycles[0].start) return date.slice(0, 7);
+  let k = cycles[0].key;
+  for (let i = 0; i < cycles.length && cycles[i].start <= date; i++) k = cycles[i].key;
+  return k;
+}
+
+function periodRange_(ym, cycles) {
+  const c = cycles.filter(x => x.key === ym)[0];
+  if (c) return { start: c.start, end: c.end, payday: true };
+  const start = ym + '-01';
+  const [y, m] = ym.split('-').map(Number);
+  let end = ym + '-' + ('0' + new Date(y, m, 0).getDate()).slice(-2);
+  if (cycles.length) {
+    if (start >= cycles[0].start) return null;     // شهر مفيهوش قبض متسجل
+    if (end >= cycles[0].start) end = addDays_(cycles[0].start, -1);
+  }
+  return { start: start, end: end, payday: false };
+}
+
+function addDays_(date, n) {
+  const p = date.split('-').map(Number);
+  const d = new Date(Date.UTC(p[0], p[1] - 1, p[2] + n));
+  return d.toISOString().slice(0, 10);
+}
+
+function daysBetween_(a, b) {
+  const pa = a.split('-').map(Number), pb = b.split('-').map(Number);
+  return Math.round((Date.UTC(pb[0], pb[1] - 1, pb[2]) - Date.UTC(pa[0], pa[1] - 1, pa[2])) / 864e5);
 }
 
 function monthKeyOf_(v) {
