@@ -565,7 +565,16 @@ function renderPayBtn(md){
   var p = md.payday, btn = $('payBtn');
   btn.style.display = (p && md.ym === p.current) ? '' : 'none';
   if (!p) return;
-  btn.textContent = p.last === p.today ? '✓ القبض اتسجل النهارده · إلغاء' : '💰 القبض نزل؟ سجّله هنا';
+  // بعد القبض: سطر هادي بس. الزرار الأصلي بيرجع بعد 25 يوم من آخر قبض
+  var since = p.last ? daysSince(p.last, p.today) : 999;
+  btn.style.color = (p.last !== p.today && since < 25) ? 'var(--mute)' : '';
+  btn.textContent = p.last === p.today ? '✓ القبض اتسجل النهارده · إلغاء'
+    : since < 25 ? 'آخر قبض: ' + shortDay(p.last)
+    : '💰 القبض نزل؟ سجّله هنا';
+}
+function daysSince(a, b){
+  var pa = a.split('-').map(Number), pb = b.split('-').map(Number);
+  return Math.round((Date.UTC(pb[0], pb[1]-1, pb[2]) - Date.UTC(pa[0], pa[1]-1, pa[2])) / 864e5);
 }
 $('payBtn').onclick = async function(){
   var p = S.md.payday, date, on;
@@ -573,6 +582,8 @@ $('payBtn').onclick = async function(){
     if (!confirm('تلغي تسجيل القبض النهارده؟')) return;
     date = p.today; on = false;
   } else {
+    var since = p.last ? daysSince(p.last, p.today) : 999;
+    if (since < 25 && !confirm('آخر قبض اتسجل من ' + since + ' يوم بس (' + shortDay(p.last) + ').\nتسجل قبض جديد؟ ده هيبدأ شهر جديد.')) return;
     var v = prompt('القبض نزل يوم إيه؟ (سيبه زي ما هو لو النهارده)', p.today);
     if (v === null) return;
     date = normNum(v).trim();
