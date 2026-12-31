@@ -198,6 +198,18 @@ async function api(action, args, extra){
   if (!out.ok) throw new Error(out.error || 'حصل خطأ');
   return out.data;
 }
+/* كذا طلب في رحلة واحدة للسيرفر: كل رحلة بتاخد حوالي ثانية ونص، فبنجمعهم */
+function batch(list){ return api('batch', list); }
+
+/* ---------- نسخة محفوظة في الموبايل: الأبلكيشن يفتح عليها فورًا ويتحدّث بعدين ---------- */
+function cacheGet(k){ try { return JSON.parse(localStorage.getItem('c_' + k) || 'null'); } catch(e) { return null; } }
+function cacheSet(k, v){ try { localStorage.setItem('c_' + k, JSON.stringify(v)); } catch(e) {} }
+
+/* ---------- صندوق الإرسال: المصاريف اللي لسه ما وصلتش السيرفر ---------- */
+function outbox(){ return cacheGet('outbox') || []; }
+function setOutbox(list){ cacheSet('outbox', list); }
+function newId(){ var a = 'abcdefghijklmnopqrstuvwxyz0123456789', s = 'E'; for (var i = 0; i < 12; i++) s += a[Math.floor(Math.random() * 36)]; return s; }
+
 /* نفس الأسماء القديمة عشان باقي الكود ما يتغيرش */
 var MAP = { getInitData: 'init', addExpense: 'add', updateExpense: 'update', deleteExpense: 'remove', setBudget: 'budget', getMonthData: 'month', getYearData: 'year' };
 function call(fn){ return api(MAP[fn] || fn, Array.prototype.slice.call(arguments, 1)); }
@@ -253,35 +265,91 @@ function icon(name){ return S.icons[name] || '📦'; }
 /* ---------- البداية ---------- */
 async function init(){
   if (!getSession()) return showLogin();
-  try { S.init = await call('getInitData'); }
-  catch(e){ if (getSession()) $('who').textContent = 'خطأ: '+errMsg(e); return; }
-  S.icons = {};
-  S.init.cats.forEach(function(c){ S.icons[c.name] = c.icon; });
-  $('who').textContent = S.init.user;
-  S.ym = S.init.period || S.init.today.slice(0,7);  // الشهر الحالي (بيبدأ من آخر قبض)
-  S.year = Number(S.init.today.slice(0,4));
-  resetForm();
-  renderRecent(S.init.recent);
-  loadMonth();
+  // 1) افتح فورًا على آخر نسخة محفوظة في الموبايل
+  var c = cacheGet('init');
+  if (c) {
+    applyInit(c, true);
+    var cm = cacheGet('m_' + S.ym);
+    if (cm) { S.md = cm; renderMonth(); }
+  }
+  // 2) هات الجديد من السيرفر في رحلة واحدة (ومعاه أي مصاريف لسه ما اتبعتتش)
+  await sync(true);
 }
+
+/* بيحط بيانات البداية على الشاشة. first = أول مرة نرسم (نفضّي الفورم) */
+function applyInit(d, first){
+  var hadInit = !!S.init;
+  S.init = d;
+  S.icons = {};
+  d.cats.forEach(function(c){ S.icons[c.name] = c.icon; });
+  $('who').textContent = d.user;
+  if (first || !hadInit) {
+    S.ym = d.period || d.today.slice(0,7);   // الشهر الحالي (بيبدأ من آخر قبض)
+    S.year = Number(d.today.slice(0,4));
+    resetForm();
+  } else { renderGrid(); renderChips(); updatePills(); }
+  renderRecent(d.recent);
+}
+
+/*
+ * المزامنة: رحلة واحدة فيها: المصاريف اللي في صندوق الإرسال + بيانات البداية + الشهر المفتوح.
+ * لو النت قاطع: المصاريف بتفضل في الصندوق وبتتبعت لوحدها بعدين.
+ */
+var syncing = false, syncAgain = false;
+async function sync(first){
+  if (syncing) { syncAgain = true; return; }
+  syncing = true;
+  var box = outbox();
+  var ym = S.ym || (S.init && S.init.period) || '';
+  var list = box.map(function(x){ return ['add', [x]]; }).concat([['init', []]]);
+  if (ym) list.push(['month', [ym]]);
+  try {
+    var r = await batch(list);
+    // أي مصروف السيرفر رد عليه (اتسجل أو اترفض) بيخرج من الصندوق. اللي اتضاف أثناء الرحلة بيفضل
+    var done = {}, failed = [];
+    box.forEach(function(x, i){ done[x.id] = 1; if (!r[i].ok) failed.push(r[i].error); });
+    setOutbox(outbox().filter(function(x){ return !done[x.id]; }));
+    if (failed.length) toast('مصروف ما اتسجلش: ' + failed[0]);
+    var ri = r[box.length];
+    if (ri && ri.ok) {
+      var periodChanged = S.init && S.init.period !== ri.data.period && S.ym === S.init.period;
+      cacheSet('init', ri.data);
+      applyInit(ri.data, first && !S.init);
+      if (periodChanged) S.ym = ri.data.period;
+    }
+    var rm = r[box.length + 1];
+    if (rm && rm.ok && rm.data.ym === S.ym) { cacheSet('m_' + S.ym, rm.data); S.md = rm.data; renderMonth(); }
+    else if (S.ym !== ym || !rm) loadMonth();
+    S.yd = null;
+  } catch(e) {
+    if (!getSession()) { syncing = false; return; }
+    if (outbox().length) toast('مفيش نت دلوقتي — المصروف محفوظ وهيتبعت لوحده');
+    else if (!S.init) $('who').textContent = 'خطأ: ' + errMsg(e);
+  }
+  syncing = false;
+  renderRecent(S.init ? S.init.recent : []);
+  if (syncAgain) { syncAgain = false; sync(); }
+}
+window.addEventListener('online', function(){ if (outbox().length) sync(); });
 
 /* ---------- آخر حاجات اتسجلت ---------- */
 function renderRecent(list){
-  S.recent = list || [];
+  // المصاريف اللي لسه في صندوق الإرسال بتظهر فوق بعلامة ⏳
+  var ids = {}; (list || []).forEach(function(x){ ids[x.id] = 1; });
+  var pend = outbox().filter(function(x){ return !ids[x.id]; }).reverse()
+    .map(function(x){ return Object.assign({}, x, { pending: true, by: (S.init && S.init.user) || '' }); });
+  S.recent = pend.concat(list || []).slice(0, Math.max(3, pend.length));
   $('recentBox').style.display = S.recent.length ? '' : 'none';
   $('recent').innerHTML = S.recent.map(function(x, i){
     return '<button class="item" type="button" data-r="' + i + '"><div class="ic">' + icon(x.category) + '</div>'
-      + '<div class="main"><div class="t">' + esc(x.note || x.category) + '</div><div class="s">' + dayLabel(x.date) + ' · ' + esc(x.by) + '</div></div>'
+      + '<div class="main"><div class="t">' + esc(x.note || x.category) + '</div><div class="s">' + (x.pending ? '⏳ بيتبعت · ' : '') + dayLabel(x.date) + ' · ' + esc(x.by) + '</div></div>'
       + '<div class="a">' + money(x.amount) + '</div></button>';
   }).join('');
-}
-/* بعد أي حفظ: نجيب آخر حاجات اتسجلت والاقتراحات الجديدة */
-async function refreshRecent(){
-  try { var d = await api('init'); S.init.recent = d.recent; S.init.suggest = d.suggest; renderRecent(d.recent); } catch(e) {}
 }
 $('recent').addEventListener('click', function(e){
   var b = e.target.closest('[data-r]'); if (!b) return;
   var x = S.recent[Number(b.dataset.r)];
+  if (x.pending) { toast('لسه بيتبعت — استنى ثانية وجرّب'); return; }
   if (!x.id) { toast('السطر ده اتكتب في الشيت مباشرة — عدّله من هناك'); return; }
   startEdit(x); window.scrollTo(0, 0);
 });
@@ -380,35 +448,46 @@ $('saveBtn').addEventListener('click', async function(){
   if (!(amount > 0)) { toast('اكتب المبلغ'); $('amount').focus(); return; }
   if (!S.cat) { toast('اختار الفئة'); return; }
   var payload = { amount: amount, category: S.cat, note: $('note').value.trim(), date: $('date').value, method: $('method').value };
-  var btn = $('saveBtn'); btn.disabled = true;
+  if (!S.editing) {
+    // التسجيل: بيظهر على طول، والإرسال للسيرفر في الخلفية
+    payload.id = newId();
+    setOutbox(outbox().concat([payload]));
+    toast('اتسجل ✓ ' + money(amount) + ' ج — ' + payload.category);
+    resetForm();
+    sync();
+    return;
+  }
+  // التعديل: بيستنى السيرفر (نادر، ومهم يتأكد)
+  var btn = $('saveBtn'); btn.disabled = true; btn.textContent = 'بيتحفظ…';
   try {
-    if (S.editing) {
-      await call('updateExpense', S.editing.id, payload);
-      toast('اتعدّل ✓');
-      resetForm(); S.yd = null; refreshRecent(); await loadMonth(); showTab('t-month');
-    } else {
-      await call('addExpense', payload);
-      toast('اتسجل ✓ ' + money(amount) + ' ج — ' + payload.category);
-      resetForm(); S.yd = null; refreshRecent(); loadMonth();
-    }
-  } catch(e) { toast('حصل خطأ: ' + errMsg(e)); }
+    var r = await batch([['update', [S.editing.id, payload]]]);
+    if (!r[0].ok) throw new Error(r[0].error);
+    toast('اتعدّل ✓');
+    resetForm(); showTab('t-month'); sync();
+  } catch(e) { toast('حصل خطأ: ' + errMsg(e)); btn.textContent = 'حفظ التعديل'; }
   finally { btn.disabled = false; }
 });
 $('cancelBtn').onclick = function(){ resetForm(); showTab('t-month'); };
 $('delBtn').onclick = async function(){
   if (!S.editing || !confirm('تمسح المصروف ده؟')) return;
-  try { await call('deleteExpense', S.editing.id); toast('اتمسح'); resetForm(); S.yd = null; refreshRecent(); await loadMonth(); showTab('t-month'); }
-  catch(e) { toast('حصل خطأ: ' + errMsg(e)); }
+  try {
+    var r = await batch([['remove', [S.editing.id]]]);
+    if (!r[0].ok) throw new Error(r[0].error);
+    toast('اتمسح'); resetForm(); showTab('t-month'); sync();
+  } catch(e) { toast('حصل خطأ: ' + errMsg(e)); }
 };
 
 /* ---------- الشهر ---------- */
 async function loadMonth(){
   $('mLabel').textContent = monthLabel(S.ym);
-  $('catBars').innerHTML = '<div class="loading">جاري التحميل…</div>';
+  var cm = cacheGet('m_' + S.ym);
+  if (cm) { S.md = cm; renderMonth(); }
+  else $('catBars').innerHTML = '<div class="loading">جاري التحميل…</div>';
   try {
     var ym = S.ym;
     var md = await call('getMonthData', ym);
     if (ym !== S.ym) return; // المستخدم غيّر الشهر قبل ما الرد يوصل
+    cacheSet('m_' + ym, md);
     S.md = md; renderMonth();
   } catch(e) { $('catBars').innerHTML = '<div class="note bad">' + esc(errMsg(e)) + '</div>'; }
 }
@@ -501,9 +580,10 @@ $('payBtn').onclick = async function(){
     on = true;
   }
   try {
-    await api('payday', [date, on]);
-    var d = await api('init'); S.init.period = d.period;
-    S.ym = d.period; S.yd = null;
+    var r = await batch([['payday', [date, on]], ['init', []]]);
+    if (!r[0].ok) throw new Error(r[0].error);
+    cacheSet('init', r[1].data); applyInit(r[1].data);
+    S.ym = r[1].data.period; S.yd = null;
     toast(on ? 'اتسجل ✓ الشهر الجديد بدأ من ' + shortDay(date) : 'اتلغى');
     loadMonth();
   } catch(e) { toast('حصل خطأ: ' + errMsg(e)); }
