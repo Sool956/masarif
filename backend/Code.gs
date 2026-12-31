@@ -35,6 +35,8 @@ const DEFAULT_CATS = [
 
 // اللي بيستخدم الأبلكيشن في الطلب الحالي (بيتحدد من كود الدخول)
 let CURRENT = null;
+// ذاكرة مؤقتة جوه الطلب الواحد: الشيت بيتقري مرة واحدة حتى لو الطلب فيه كذا حاجة
+let MEMO = {};
 
 /* ================= API ================= */
 
@@ -45,6 +47,7 @@ let CURRENT = null;
 function doPost(e) {
   let out;
   try {
+    MEMO = {};
     const req = JSON.parse((e && e.postData && e.postData.contents) || '{}');
     if (req.action === 'login') {
       out = { ok: true, data: login_(req.idToken) };
@@ -53,6 +56,17 @@ function doPost(e) {
     CURRENT = userForSession_(req.session);
     if (!CURRENT) { out = { ok: false, auth: true, error: 'لازم تسجل دخول تاني' }; throw null; }
     if (req.action === 'logout') { endSession_(req.session); out = { ok: true }; throw null; }
+    // batch: كذا طلب في رحلة واحدة للسيرفر — [[action, args], ...]
+    // كل طلب ليه نتيجته لوحده، فلو واحد فشل الباقي بيكمل
+    if (req.action === 'batch') {
+      out = { ok: true, data: (req.args || []).map(r => {
+        const f = ACTIONS_[r && r[0]];
+        if (!f) return { ok: false, error: 'طلب مش معروف' };
+        try { return { ok: true, data: f.apply(null, r[1] || []) }; }
+        catch (err) { return { ok: false, error: String(err && err.message || err) }; }
+      }) };
+      throw null;
+    }
     const fn = ACTIONS_[req.action];
     if (!fn) throw new Error('طلب مش معروف');
     out = { ok: true, data: fn.apply(null, req.args || []) };
@@ -200,11 +214,18 @@ function recent_(all) {
     .slice(0, 3).map(o => o.x);
 }
 
+/**
+ * الأبلكيشن بيعمل الـ ID بنفسه وبيبعته، عشان لو النت قطع وبعت نفس المصروف تاني
+ * ما يتسجلش مرتين: لو الـ ID موجود قبل كده بنرجّعه من غير ما نضيف.
+ */
 function addExpense_(e) {
   const v = validate_(e);
-  const id = 'E' + Utilities.getUuid().replace(/-/g, '').slice(0, 10);
+  const given = String(e && e.id || '');
+  const id = /^E[0-9a-z]{10,16}$/.test(given) ? given : 'E' + Utilities.getUuid().replace(/-/g, '').slice(0, 10);
   withLock_(() => {
+    if (findRow_(id)) return;
     sheet_(SHEETS.EXP).appendRow([id, v.date, v.amount, v.category, v.note, v.method, CURRENT.key, new Date()]);
+    delete MEMO.exp;
   });
   return id;
 }
@@ -215,6 +236,7 @@ function updateExpense_(id, e) {
     const row = findRow_(id);
     if (!row) throw new Error('المصروف ده مش موجود — ممكن يكون اتمسح');
     sheet_(SHEETS.EXP).getRange(row, 2, 1, 5).setValues([[v.date, v.amount, v.category, v.note, v.method]]);
+    delete MEMO.exp;
     return true;
   });
 }
@@ -224,6 +246,7 @@ function deleteExpense_(id) {
     const row = findRow_(id);
     if (!row) return false;
     sheet_(SHEETS.EXP).deleteRow(row);
+    delete MEMO.exp;
     return true;
   });
 }
@@ -412,8 +435,9 @@ function readRows_(name) {
 }
 
 function readExpenses_() {
+  if (MEMO.exp) return MEMO.exp.map(x => Object.assign({}, x));
   const names = peopleMap_();
-  return readRows_(SHEETS.EXP).map(r => {
+  MEMO.exp = readRows_(SHEETS.EXP).map(r => {
     const d = toDate_(r[1]);
     const amount = Number(String(r[2]).replace(/,/g, '')) || 0;
     if (!d || !(amount > 0)) return null;
@@ -424,9 +448,15 @@ function readExpenses_() {
       method: String(r[5] || ''), by: names[by] || by, ts: tsStr_(r[7]),
     };
   }).filter(Boolean);
+  return MEMO.exp.map(x => Object.assign({}, x));
 }
 
+/** الأسماء بتتقري من الشيت مرة كل 10 دقايق بس (Cache Service) — بتتطلب في كل طلب */
 function peopleMap_() {
+  if (MEMO.ppl) return MEMO.ppl;
+  const cache = CacheService.getScriptCache();
+  const hit = cache.get('PPL');
+  if (hit) return (MEMO.ppl = JSON.parse(hit));
   const out = {};
   const sh = ss_().getSheetByName(SHEETS.PPL);
   if (!sh || sh.getLastRow() < 2) return out;
@@ -435,7 +465,8 @@ function peopleMap_() {
     const name = String(r[1] || '').trim();
     if (key && name) out[key] = name;
   });
-  return out;
+  cache.put('PPL', JSON.stringify(out), 600);
+  return (MEMO.ppl = out);
 }
 
 function monthTotals_(all, cycles) {
@@ -465,16 +496,19 @@ function setPayday_(date, on) {
     rows.forEach((r, i) => { const d = toDate_(r[0]); if (d && fmt_(d) === date) idx.push(i + 2); });
     if (on && !idx.length) sh.appendRow([date, CURRENT.key, new Date()]);
     if (!on) idx.reverse().forEach(row => sh.deleteRow(row));
+    delete MEMO.pay;
     return true;
   });
 }
 
 function readPaydays_() {
+  if (MEMO.pay) return MEMO.pay.slice();
   const sh = ss_().getSheetByName(SHEETS.PAY);
   if (!sh || sh.getLastRow() < 2) return [];
   const set = {};
   sh.getRange(2, 1, sh.getLastRow() - 1, 1).getValues().forEach(r => { const d = toDate_(r[0]); if (d) set[fmt_(d)] = 1; });
-  return Object.keys(set).sort();
+  MEMO.pay = Object.keys(set).sort();
+  return MEMO.pay.slice();
 }
 
 /** [{key, start, end}] — end فاضي يعني الشهر لسه شغال */
